@@ -1,0 +1,617 @@
+# DFlash: Block Diffusion for Flash Speculative Decoding 技术解读
+
+> 论文链接：https://arxiv.org/abs/2602.06036  
+> 论文主题：使用 Block Diffusion 模型作为 speculative decoding 的 draft model，加速大语言模型推理。
+
+## 1. 摘要
+
+DFlash 提出了一种新的 speculative decoding 框架：使用 **block diffusion language model** 作为草稿模型，一次并行生成多个 draft token，再由目标自回归大模型进行验证。
+
+相比 EAGLE-3 等自回归 draft 方法，DFlash 的核心优势是：
+
+- draft 阶段不再逐 token 串行生成；
+- block 内多个 token 可以并行预测；
+- 使用目标模型 hidden states 增强 draft 质量；
+- 通过 KV injection 让目标模型上下文持续影响 draft model 的每一层；
+- 在数学、代码、推理和对话任务上获得显著加速。
+
+一句话概括：
+
+> DFlash 将 diffusion 模型从“直接替代自回归 LLM”的角色，转变为“快速并行 draft generator”，再结合 speculative decoding 保证最终输出质量。
+
+---
+
+## 2. 背景
+
+### 2.1 自回归推理瓶颈
+
+传统大语言模型生成是自回归的：
+
+```text
+token_1 -> token_2 -> token_3 -> ... -> token_n
+```
+
+每个 token 都依赖前面已生成 token，因此推理过程高度串行。
+
+这会导致：
+
+- 长输出任务延迟高；
+- reasoning / CoT 输出成本高；
+- 代码生成吞吐受限；
+- GPU 并行能力难以充分利用。
+
+### 2.2 Speculative Decoding
+
+Speculative decoding 的基本思想是：
+
+1. 使用一个较小的 draft model 先预测多个 token；
+2. 使用目标大模型一次性验证这些 token；
+3. 连续正确的 token 被接受；
+4. 第一个错误 token 之后的草稿被丢弃，并重新生成。
+
+示意：
+
+```text
+prefix
+  |
+  | draft model predicts
+  v
+[t1, t2, t3, t4]
+  |
+  | target model verifies
+  v
+accept [t1, t2, t3], reject t4
+```
+
+该方法可以在不改变目标模型输出分布的前提下减少目标模型调用次数。
+
+### 2.3 现有方法的问题
+
+EAGLE、EAGLE-2、EAGLE-3 等方法虽然有效，但 draft model 通常仍然是自回归结构。
+
+如果 draft 长度为 `γ`，则 draft model 需要近似执行 `γ` 次 step：
+
+```text
+T_draft ≈ γ × T_step
+```
+
+因此：
+
+- draft 越长，draft 阶段越慢；
+- 小 draft model 虽快但准确率不足；
+- 大 draft model 准确率高但成本高；
+- draft latency 和 acceptance length 之间存在明显 trade-off。
+
+DFlash 试图解决这个问题：
+
+> 能否让 draft model 一次并行生成一整块 token？
+
+---
+
+## 3. 方法总览
+
+DFlash 使用 block diffusion 模型生成 draft token。
+
+传统自回归 draft：
+
+```text
+x1 -> x2 -> x3 -> x4
+```
+
+DFlash draft：
+
+```text
+[MASK] [MASK] [MASK] [MASK]
+   |      |      |      |
+   v      v      v      v
+  x1     x2     x3     x4
+```
+
+block 内 token 可以并行去噪生成。
+
+DFlash 整体流程：
+
+1. 目标模型处理当前 prefix，得到 hidden states；
+2. 从目标模型多个层抽取 hidden features；
+3. 将这些 hidden features 融合为 target context features；
+4. 将 target context features 注入 diffusion draft model；
+5. draft model 并行预测一个 block 的候选 token；
+6. 目标模型验证这些 token；
+7. 接受连续正确 token，进入下一轮。
+
+---
+
+## 4. 核心设计
+
+### 4.1 Block Diffusion Drafting
+
+DFlash 使用 diffusion 模型预测 block 中的 masked token。
+
+一个 block 通常由：
+
+- 一个 clean anchor token；
+- 后续多个 masked positions；
+- 用于预测 masked token 的 diffusion transformer；
+
+组成。
+
+示意：
+
+```text
+anchor token | [MASK] [MASK] [MASK] ... [MASK]
+```
+
+模型目标是基于 anchor 和上下文并行预测后续 masked token。
+
+相比自回归 draft，block diffusion 的关键优势是：
+
+```text
+自回归 draft latency:     O(block_size)
+diffusion draft latency:  接近 O(1) 或小常数步
+```
+
+实际延迟仍与模型大小、attention 开销、block size 有关，但不会像自回归方法那样严格逐 token 增长。
+
+---
+
+### 4.2 使用目标模型 Hidden States
+
+DFlash 不让 draft model 独立预测，而是利用目标模型的内部表示。
+
+目标模型在处理 prefix 时会产生多层 hidden states：
+
+```text
+h_1, h_2, ..., h_L
+```
+
+DFlash 从若干层中抽取 hidden states，并融合成 target context features。
+
+直觉是：
+
+> 目标模型 hidden states 中包含比 logits 更丰富的预测信息，可以帮助 draft model 更接近目标模型行为。
+
+这种设计提升了 draft token 被目标模型接受的概率。
+
+---
+
+### 4.3 KV Injection
+
+仅在输入层拼接目标 hidden states 可能不足，因为目标模型信息会在 draft transformer 深层中逐渐稀释。
+
+DFlash 因此提出 **KV injection**：
+
+> 将融合后的 target context features 注入 draft model 每一层的 Key / Value cache。
+
+也就是说，draft model 在每一层都可以 attend 到目标模型上下文。
+
+效果：
+
+- 增强 draft model 对目标模型语义状态的感知；
+- 提高候选 token 与目标模型分布的一致性；
+- 提升 acceptance length；
+- 使更深 draft model 的收益更明显。
+
+---
+
+### 4.4 Verification
+
+DFlash 仍然使用标准 speculative decoding verification。
+
+目标模型对 draft token 进行并行验证：
+
+```text
+prefix + draft_tokens -> target logits
+```
+
+然后从左到右比较 draft token 是否与目标模型选择一致。
+
+若前 `k` 个 token 被接受，则一次推进 `k` 个 token。
+
+这保证了最终生成结果仍由目标模型决定，因此 DFlash 不改变目标模型输出质量。
+
+---
+
+## 5. 训练方法
+
+### 5.1 目标模型冻结
+
+训练时目标大模型保持冻结。
+
+DFlash 只训练 diffusion draft model，使其学习目标模型的输出行为。
+
+这样做的原因是：
+
+- 避免改变 target model；
+- 使 draft model 专门适配目标模型；
+- speculative decoding 的最终质量仍由 target model 保证。
+
+---
+
+### 5.2 随机 Anchor 和 Masked Block
+
+DFlash 的训练样本不是简单切分完整 response，而是在 response 中随机采样 anchor token。
+
+训练流程：
+
+1. 从目标 response 中采样一个 anchor position；
+2. anchor token 作为 block 中的 clean token；
+3. anchor 后面的若干 token 被 mask；
+4. draft model 预测这些 masked token。
+
+示意：
+
+```text
+... x_i | [MASK] [MASK] [MASK] ...
+       anchor
+```
+
+该训练方式更贴近推理阶段，因为 speculative decoding 中每一轮也是基于已确认 token 继续预测后续 block。
+
+---
+
+### 5.3 Sparse Attention 防止信息泄漏
+
+为了提高训练效率，多个 block 可以拼接在同一个训练序列中。
+
+但不同 block 之间不能互相看到答案，否则会发生信息泄漏。
+
+DFlash 使用 sparse attention mask：
+
+- block 内 token 可以互相 attention；
+- 不同 block 的 response token 之间不能泄漏；
+- 所有 block 都可以访问 target context features。
+
+这样既保持训练效率，又符合推理阶段约束。
+
+---
+
+### 5.4 Loss Weighting
+
+在 speculative decoding 中，block 前部 token 更重要。
+
+如果第一个 token 错误，则后面 token 即使正确也无法被接受。
+
+因此 DFlash 对 block 内 token 使用位置相关权重：
+
+```text
+w_k = exp(-(k - 1) / γ)
+```
+
+其中：
+
+- `k` 是 block 内位置；
+- `γ` 是控制衰减速度的超参数。
+
+靠前 token 的 loss 权重更高。
+
+目的不是最大化平均 token accuracy，而是最大化实际 acceptance length。
+
+---
+
+### 5.5 共享 Embedding 和 LM Head
+
+DFlash 共享目标模型的：
+
+- token embedding；
+- LM head。
+
+只训练中间的 draft transformer layers。
+
+这样可以：
+
+- 减少参数量；
+- 保持词表空间一致；
+- 让 draft model 输出更贴近目标模型。
+
+---
+
+## 6. 推理流程
+
+DFlash 推理可以抽象为以下伪代码：
+
+```python
+while not finished:
+    target_hidden = target_model.forward_prefix(prefix)
+    context_features = fuse_hidden_states(target_hidden)
+
+    draft_tokens = diffusion_draft_model.generate_block(
+        prefix=prefix,
+        context_features=context_features,
+        block_size=gamma,
+    )
+
+    accepted_tokens = target_model.verify(prefix, draft_tokens)
+    prefix.extend(accepted_tokens)
+```
+
+其中关键成本包括：
+
+- target model prefix / verification forward；
+- hidden state extraction；
+- diffusion draft forward；
+- KV injection 相关内存与计算；
+- acceptance length 决定的循环次数。
+
+---
+
+## 7. 实验结果
+
+论文在多个模型和任务上验证 DFlash。
+
+### 7.1 目标模型
+
+实验涉及：
+
+- LLaMA-3.1-Instruct 8B；
+- Qwen3-4B；
+- Qwen3-8B；
+- Qwen3-Coder-30B-A3B-Instruct。
+
+### 7.2 任务
+
+覆盖任务包括：
+
+- GSM8K；
+- MATH-500；
+- AIME25；
+- HumanEval；
+- MBPP；
+- LiveCodeBench；
+- MT-Bench；
+- Alpaca；
+- GPQA。
+
+### 7.3 加速效果
+
+论文报告的主要现象：
+
+- 在 Qwen3 系列模型上，greedy decoding 平均约 4.9x 加速；
+- sampling 场景平均约 4.1x 加速；
+- reasoning 模型上约 3.9x 到 4.5x 加速；
+- 部分任务上超过 6x；
+- 相比 EAGLE-3，通常快约 2.2x 到 2.5x。
+
+在 Qwen3-8B 的部分任务上，论文给出的对比如下：
+
+| 任务 | EAGLE-3 | DFlash |
+|---|---:|---:|
+| GSM8K | 2.23x | 5.15x |
+| MATH-500 | 2.05x | 6.08x |
+| AIME25 | 2.06x | 5.62x |
+| HumanEval | 2.17x | 5.14x |
+| MBPP | 1.93x | 4.65x |
+| LiveCodeBench | 1.81x | 5.51x |
+| MT-Bench | 1.90x | 2.75x |
+
+---
+
+## 8. SGLang Serving 实验
+
+论文还在 SGLang 上测试了真实 serving 吞吐。
+
+结果显示，在不同 concurrency 下，DFlash 对多个模型都有明显提升。
+
+代表性现象：
+
+- Qwen3-8B 在 MATH-500 上最高约 5.1x；
+- HumanEval 上约 2.4x 到 4.0x；
+- Qwen3-Coder 代码任务约 2.3x 到 3.5x。
+
+这说明 DFlash 不只是离线 benchmark 方法，也具备推理服务部署潜力。
+
+---
+
+## 9. 消融实验结论
+
+### 9.1 Draft Model 层数
+
+论文比较了 3 层、5 层、8 层 draft model。
+
+结论：
+
+- 3 层：draft 太弱，接受率不足；
+- 8 层：更准，但 draft latency 增加；
+- 5 层：通常速度和接受率平衡最好。
+
+说明 DFlash 的 draft model 不是越深越好，而要平衡 draft cost 与 acceptance length。
+
+---
+
+### 9.2 Target Hidden Features 数量
+
+使用更多目标模型 hidden states 通常能提升接受率。
+
+例如 5 个 hidden features 通常优于 3 个。
+
+代价是：
+
+- 训练成本更高；
+- 推理时需要缓存更多中间状态；
+- 显存占用增加。
+
+---
+
+### 9.3 Block Size
+
+block size 是关键超参数。
+
+论文观察：
+
+- 训练 block size = 16 且推理 block size = 16 时，数学和代码任务表现较好；
+- 大 block size 训练出的模型可以较好泛化到小 block size；
+- 小 block size 训练出的模型不容易泛化到大 block size。
+
+实际部署中，最佳 block size 可能依赖：
+
+- batch size；
+- concurrency；
+- prompt / output 长度；
+- 任务类型；
+- GPU 型号；
+- target model verification 成本。
+
+论文将 adaptive block-size scheduling 留作未来工作。
+
+---
+
+## 10. 与 EAGLE-3 对比
+
+| 维度 | EAGLE-3 | DFlash |
+|---|---|---|
+| Draft 模型类型 | 自回归 | Block diffusion |
+| Draft 生成方式 | 逐 token 生成 | block 内并行生成 |
+| 是否利用目标 hidden states | 是 | 是，且通过 KV injection 深度注入 |
+| Draft latency | 随 draft 长度增长 | 对 block size 更不敏感 |
+| 优势 | 成熟、稳定、实现相对直接 | 并行度高，加速明显 |
+| 劣势 | draft 阶段仍然串行 | 训练和推理集成更复杂 |
+
+本质区别：
+
+> EAGLE-3 是更强的自回归草稿模型；DFlash 是把草稿生成改成并行 block diffusion。
+
+---
+
+## 11. 技术价值
+
+DFlash 的价值主要体现在三个方面。
+
+### 11.1 重新定位 Diffusion LLM
+
+过去 diffusion language model 常被视为自回归 LLM 的替代路线。
+
+但直接替代难度很高，因为生成质量和生态成熟度都不如自回归模型。
+
+DFlash 提供了更实际的定位：
+
+> diffusion 模型不需要直接打败自回归模型，只需要作为快速 draft generator。
+
+最终质量由 target model verification 保证。
+
+### 11.2 并行化 Draft 阶段
+
+Speculative decoding 的收益取决于：
+
+```text
+speedup ≈ accepted_tokens_per_round / round_cost
+```
+
+DFlash 通过并行生成 block 降低 draft cost，并通过 hidden state conditioning 提高 accepted tokens。
+
+因此它同时优化了 speculative decoding 的两个关键变量。
+
+### 11.3 适合长输出和高吞吐场景
+
+DFlash 特别适合：
+
+- reasoning 模型；
+- 数学推理；
+- 代码生成；
+- 长 CoT；
+- 高并发 serving；
+- 已经支持 hidden states 和 KV cache 定制的推理系统。
+
+---
+
+## 12. 局限与部署挑战
+
+### 12.1 需要为每个 Target Model 训练 Draft Model
+
+DFlash draft model 强依赖目标模型 hidden states。
+
+因此不同 target model 通常需要单独训练对应 draft model。
+
+这会带来训练和维护成本。
+
+---
+
+### 12.2 需要访问目标模型 Hidden States
+
+DFlash 需要读取目标模型中间层 hidden states。
+
+这要求推理框架支持：
+
+- 暴露中间层 hidden states；
+- 缓存这些特征；
+- 将特征传递给 draft model；
+- 支持 KV injection。
+
+对黑盒 API 或封闭推理服务并不友好。
+
+---
+
+### 12.3 显存开销增加
+
+额外开销来自：
+
+- target hidden states 缓存；
+- draft model 参数；
+- KV injection 的 Key / Value；
+- block diffusion 并行 attention。
+
+在大模型和高并发场景下，需要仔细评估显存收益与成本。
+
+---
+
+### 12.4 Block Size 调度尚未成熟
+
+论文展示了 block size 的重要性，但没有给出完整的在线自适应调度策略。
+
+真实系统中可能需要根据负载动态选择：
+
+```text
+low concurrency:  更大 block size，追求单请求 latency
+high concurrency: 更保守 block size，避免 verification 浪费
+```
+
+---
+
+## 13. 实现启发
+
+如果在推理系统中实现类似 DFlash，需要关注以下模块：
+
+1. **Target model hidden state export**
+   - 从指定层抽取 hidden states；
+   - 避免破坏现有 KV cache 路径。
+
+2. **Feature fusion module**
+   - 融合多层 target hidden states；
+   - 控制 feature 维度与 draft model 对齐。
+
+3. **Diffusion draft model**
+   - 支持 block mask input；
+   - 支持并行预测 block token；
+   - 共享 target embedding 和 LM head。
+
+4. **KV injection**
+   - 将 target context features 注入 draft model 每一层；
+   - 注意 batch、sequence length、position encoding 对齐。
+
+5. **Speculative verification**
+   - 与现有 speculative decoding 框架兼容；
+   - 支持 greedy 与 sampling；
+   - 统计 acceptance length 和 speedup。
+
+6. **Runtime scheduler**
+   - 动态选择 block size；
+   - 根据 concurrency 和 acceptance rate 调整策略。
+
+---
+
+## 14. 结论
+
+DFlash 是一篇将 diffusion language model 与 speculative decoding 结合得比较自然的工作。
+
+它的关键洞察是：
+
+> diffusion 模型的并行生成能力，不一定适合直接替代自回归 LLM，但非常适合作为 speculative decoding 的 draft generator。
+
+通过 block diffusion、target hidden states、KV injection 和面向 acceptance length 的训练目标，DFlash 显著提高了 draft 阶段效率，并在多个数学、代码和对话任务上超过 EAGLE-3。
+
+该方法具有实际推理服务价值，但部署门槛也较高，主要挑战包括：
+
+- 每个 target model 需要单独适配；
+- 推理框架需要支持 hidden state export 和 KV injection；
+- 显存与调度策略需要优化；
+- block size 需要根据负载动态选择。
+
+总体而言，DFlash 的技术路线适合关注 LLM 推理加速、speculative decoding、SGLang/vLLM serving 优化和 diffusion language model 应用的工程团队重点参考。

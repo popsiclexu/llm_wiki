@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "last_updated": "2026-04-17T10:01:04Z",
+  "sources": {
+    "/mnt/c/Users/zhenxue.xu/llmwiki/_raw/sglang-kv-cache-and-scheduling.md": {
+      "ingested_at": "2026-04-17T10:01:04Z",
+      "size_bytes": 7624,
+      "modified_at": "2026-04-16T02:15:12Z",
+      "content_hash": "sha256:dc32fd3c0e263a25ee42ab0b837b7a4073c47d50cb00281e7254906ed1217fd7",
+      "source_type": "document",
+      "project": null,
+      "pages_created": [
+        "entities/sglang.md",
+        "concepts/sglang-kv-cache-scheduling.md",
+        "concepts/sglang-ignore-eos-retract-loop.md",
+        "references/sglang-kv-cache-and-scheduling-note.md"
+      ],
+      "pages_updated": []
+    }
+  },
+  "projects": {},
+  "stats": {
+    "total_sources_ingested": 1,
+    "total_pages": 4,
+    "total_projects": 0,
+    "last_full_rebuild": null
+  }
+}
